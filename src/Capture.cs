@@ -6,33 +6,31 @@ using System.Windows.Forms;
 
 namespace FpsMouse
 {
-    enum Mode { Auto, On, Off }
-
-    // Laptop side: while a game on the PC holds the cursor, keeps mouse events away from
-    // DeskIn and sends the raw movement over our own link instead.
-    // Everything here runs on one dedicated thread so the UI can never delay the mouse.
+    // While switched on and DeskIn is in front, keeps the real mouse away from DeskIn and
+    // hands the raw movement to Steer. Runs on its own thread so the UI can never delay it.
     sealed class Capture : NativeWindow, IDisposable
     {
-        const int WhKeyboard = 13, WhMouse = 14, WmInput = 0xFF;
+        const int WhKeyboard = 13, WhMouse = 14, WmInput = 0xFF, ToggleKey = 0x77; // F8
         const uint HeaderSize = 24;
 
-        readonly ClientLink link;
-        readonly Func<bool> targetInFront;
+        readonly Steer steer;
+        readonly DeskInWindow target;
+        readonly Config config;
         readonly Native.HookProc mouseProc, keyProc;
         readonly byte[] raw = new byte[128];
         ApplicationContext context;
         IntPtr mouseHook, keyHook;
-        bool capturing, ctrl, alt, eatG;
-        int rawCount, hookCount;
-        uint targetSince, hookedAt;
-        volatile int mode = (int)Mode.Auto;
+        bool ctrl, alt;
+        volatile bool capturing, on;
+        int eaten, rawCount, hookCount, targetSince, hookedAt;
+        string cursor = "";
 
         public event Action<string> Notice; // raised on the capture thread
+        public event Action Nudged;
 
-        public Capture(ClientLink link, Func<bool> targetInFront)
+        public Capture(Steer steer, DeskInWindow target, Config config)
         {
-            this.link = link;
-            this.targetInFront = targetInFront;
+            this.steer = steer; this.target = target; this.config = config;
             mouseProc = OnMouse; keyProc = OnKey;
             ManualResetEvent ready = new ManualResetEvent(false);
             Thread t = new Thread(delegate()
@@ -57,35 +55,52 @@ namespace FpsMouse
             ready.WaitOne();
         }
 
-        public Mode Mode { get { return (Mode)mode; } set { mode = (int)value; } }
+        public bool On { get { return on; } set { on = value; } }
         public bool Capturing { get { return capturing; } }
 
         void Evaluate()
         {
-            uint now = Proto.Now;
+            int now = Environment.TickCount;
             if (Native.SecureDesktop())
             {
                 // Ctrl+Alt+Del doubles as a guaranteed way out.
-                if (capturing) { Stop(); Mode = Mode.Off; Say("已關閉遊戲滑鼠"); }
+                if (on) { on = false; Stop(); Say("遊戲滑鼠：關"); }
                 targetSince = 0; ctrl = alt = false;
                 return;
             }
-            bool target = targetInFront();
-            if (!target) { targetSince = 0; ctrl = alt = false; Unhook(ref keyHook); }
-            else if (targetSince == 0) { targetSince = now; hookedAt = 0; }
+            bool front = target.InFront();
+            if (!front) { targetSince = 0; ctrl = alt = false; Unhook(ref keyHook); }
+            else
+            {
+                if (targetSince == 0) { targetSince = now | 1; hookedAt = 0; }
+                string c = Native.CursorState();
+                if (c != cursor) { cursor = c; Log.Write("cursor " + c + (capturing ? " (game mouse on)" : "")); }
+            }
 
             // The newest hook is called first. DeskIn may add its own when it gains focus,
             // so ours are renewed shortly afterwards and then every few seconds.
-            if (target && now - targetSince > 300 && (hookedAt == 0 || now - hookedAt > 3000))
+            if (front && now - targetSince > 300 && (hookedAt == 0 || now - hookedAt > 3000))
             {
-                hookedAt = now;
+                hookedAt = now | 1;
                 Renew(ref keyHook, WhKeyboard, keyProc);
                 if (capturing) Renew(ref mouseHook, WhMouse, mouseProc);
             }
 
-            bool want = target && link.Connected && (Mode == Mode.On || (Mode == Mode.Auto && link.HostHidden));
+            bool want = front && on;
+            if (want) Place();
             if (want && !capturing && !AnyButtonDown()) Start();
             else if (!want && capturing) Stop();
+        }
+
+        // DeskIn fits the picture inside its window, so both share the same middle.
+        void Place()
+        {
+            Native.Rect r = target.Area;
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            double shown = Math.Min(w, h * (double)config.RemoteW / config.RemoteH);
+            double picH = shown * config.RemoteH / config.RemoteW;
+            steer.Place(r.Left + w / 2 + config.NudgeX, r.Top + h / 2 + config.NudgeY,
+                (int)(shown * 0.45), (int)(picH * 0.45), shown / config.RemoteW * config.Speed);
         }
 
         static bool AnyButtonDown()
@@ -101,8 +116,11 @@ namespace FpsMouse
             RegisterRaw(0x100, Handle); // RIDEV_INPUTSINK: deliver even though DeskIn has focus
             Renew(ref mouseHook, WhMouse, mouseProc);
             if (mouseHook == IntPtr.Zero) { RegisterRaw(1, IntPtr.Zero); return; }
-            link.Active = true;
+            steer.Sent = 0;
+            steer.Start();
             capturing = true;
+            Native.Rect r = target.Area;
+            Log.Write("on: picture area " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + " at " + r.Left + "," + r.Top + ", cursor " + Native.CursorState());
         }
 
         void Stop()
@@ -111,7 +129,8 @@ namespace FpsMouse
             capturing = false;
             Unhook(ref mouseHook);
             RegisterRaw(1, IntPtr.Zero); // RIDEV_REMOVE
-            link.Active = false;
+            steer.Stop();
+            Log.Write("off: " + rawCount + " mouse events in, " + steer.Sent + " positions out" + (rawCount == 0 ? ", hook fallback " + hookCount : ""));
         }
 
         static void RegisterRaw(uint flags, IntPtr window)
@@ -147,7 +166,7 @@ namespace FpsMouse
                     && BitConverter.ToUInt32(raw, 44) != (uint)(int)Native.Signature)
                 {
                     int dx = BitConverter.ToInt32(raw, 36), dy = BitConverter.ToInt32(raw, 40);
-                    if (dx != 0 || dy != 0) { rawCount++; link.Move(dx, dy); }
+                    if (dx != 0 || dy != 0) { rawCount++; steer.Move(dx, dy); }
                 }
             }
             base.WndProc(ref m);
@@ -168,47 +187,50 @@ namespace FpsMouse
                     {
                         Native.Point p;
                         Native.GetCursorPos(out p);
-                        link.Move(m.Pt.X - p.X, m.Pt.Y - p.Y);
+                        steer.Move(m.Pt.X - p.X, m.Pt.Y - p.Y);
                     }
                     break;
-                case 0x201: link.Button(0, true); break;
-                case 0x202: link.Button(0, false); break;
-                case 0x204: link.Button(1, true); break;
-                case 0x205: link.Button(1, false); break;
-                case 0x207: link.Button(2, true); break;
-                case 0x208: link.Button(2, false); break;
-                case 0x20B: link.Button(hi == 2 ? 4 : 3, true); break;
-                case 0x20C: link.Button(hi == 2 ? 4 : 3, false); break;
-                case 0x20A: link.Wheel(hi, false); break;
-                case 0x20E: link.Wheel(hi, true); break;
+                case 0x201: steer.Button(0, true); break;
+                case 0x202: steer.Button(0, false); break;
+                case 0x204: steer.Button(1, true); break;
+                case 0x205: steer.Button(1, false); break;
+                case 0x207: steer.Button(2, true); break;
+                case 0x208: steer.Button(2, false); break;
+                case 0x20B: steer.Button(hi == 2 ? 4 : 3, true); break;
+                case 0x20C: steer.Button(hi == 2 ? 4 : 3, false); break;
+                case 0x20A: steer.Wheel(hi, false); break;
+                case 0x20E: steer.Wheel(hi, true); break;
             }
-            return (IntPtr)1; // swallowed: DeskIn never sees it
+            return (IntPtr)1; // swallowed: Steer repeats it for DeskIn
         }
 
         IntPtr OnKey(int code, IntPtr w, IntPtr l)
         {
             if (code >= 0)
             {
-                // Only Ctrl, Alt and G are looked at, and nothing is stored or sent.
+                // Only F8, Ctrl, Alt and the arrows are looked at, and nothing is stored or sent.
                 Native.KeyHook k = (Native.KeyHook)Marshal.PtrToStructure(l, typeof(Native.KeyHook));
                 bool isDown = (int)w == 0x100 || (int)w == 0x104;
-                if (k.Vk == 0xA2 || k.Vk == 0xA3 || k.Vk == 0x11) ctrl = isDown;
-                else if (k.Vk == 0xA4 || k.Vk == 0xA5 || k.Vk == 0x12) alt = isDown;
-                else if (k.Vk == 'G')
+                int vk = (int)k.Vk;
+                if (vk == 0xA2 || vk == 0xA3 || vk == 0x11) ctrl = isDown;
+                else if (vk == 0xA4 || vk == 0xA5 || vk == 0x12) alt = isDown;
+                else if (!isDown && eaten == vk) { eaten = 0; return (IntPtr)1; }
+                else if (isDown && vk == ToggleKey)
                 {
-                    if (isDown && ctrl && alt) { if (!eatG) { eatG = true; Toggle(); } return (IntPtr)1; }
-                    if (!isDown && eatG) { eatG = false; return (IntPtr)1; }
+                    if (eaten != vk) { eaten = vk; on = !on; Say(on ? "遊戲滑鼠：開" : "遊戲滑鼠：關"); }
+                    return (IntPtr)1;
+                }
+                else if (isDown && capturing && ctrl && alt && vk >= 0x25 && vk <= 0x28)
+                {
+                    eaten = vk;
+                    if (vk == 0x25) config.NudgeX--; else if (vk == 0x27) config.NudgeX++;
+                    else if (vk == 0x26) config.NudgeY--; else config.NudgeY++;
+                    Say("中心微調 " + config.NudgeX + ", " + config.NudgeY);
+                    Action n = Nudged; if (n != null) n();
+                    return (IntPtr)1;
                 }
             }
             return Native.CallNextHookEx(IntPtr.Zero, code, w, l);
-        }
-
-        void Toggle()
-        {
-            if (capturing) { Mode = Mode.Off; Stop(); Say("遊戲滑鼠：關閉"); }
-            else if (Mode == Mode.Off) { Mode = Mode.Auto; Say("遊戲滑鼠：自動"); }
-            else if (Mode == Mode.Auto) { Mode = Mode.On; Say(link.Connected ? "遊戲滑鼠：強制開啟" : "強制開啟，但還沒連上主機"); }
-            else { Mode = Mode.Off; Say("遊戲滑鼠：關閉"); }
         }
 
         void Say(string s) { Action<string> n = Notice; if (n != null) n(s); }
@@ -217,13 +239,14 @@ namespace FpsMouse
     }
 
     // True while the named program is in front and the cursor is over its window.
-    sealed class ForegroundWatch
+    class DeskInWindow
     {
         readonly string process;
         int lastPid; bool lastMatch;
-        public ForegroundWatch(string process) { this.process = process; }
+        public DeskInWindow(string process) { this.process = process; }
+        public Native.Rect Area; // client area in screen pixels
 
-        public bool InFront()
+        public virtual bool InFront()
         {
             IntPtr w = Native.GetForegroundWindow();
             if (w == IntPtr.Zero) return false;
@@ -236,9 +259,11 @@ namespace FpsMouse
                 catch (Exception) { lastMatch = false; }
             }
             if (!lastMatch) return false;
-            Native.Rect r; Native.Point c;
-            return Native.GetWindowRect(w, out r) && Native.GetCursorPos(out c)
-                && c.X >= r.Left && c.X < r.Right && c.Y >= r.Top && c.Y < r.Bottom;
+            Native.Rect r; Native.Point o = new Native.Point(), c;
+            if (!Native.GetClientRect(w, out r) || !Native.ClientToScreen(w, ref o) || !Native.GetCursorPos(out c)) return false;
+            r.Left += o.X; r.Right += o.X; r.Top += o.Y; r.Bottom += o.Y;
+            Area = r;
+            return c.X >= r.Left && c.X < r.Right && c.Y >= r.Top && c.Y < r.Bottom;
         }
     }
 }

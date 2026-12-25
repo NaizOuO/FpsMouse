@@ -1,154 +1,150 @@
 using System;
 using System.Collections.Generic;
-using System.Net;
-using System.Net.Sockets;
+using System.Diagnostics;
+using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Forms;
 
 namespace FpsMouse
 {
-    // Usage: Tests.exe         network tests only, does not touch the mouse
-    //        Tests.exe --live  also takes over the real mouse for about two seconds
+    // Usage: Tests.exe         logic only, does not touch the mouse
+    //        Tests.exe --live  also takes over the real mouse for a few seconds
     static class Tests
     {
-        sealed class Recorder : IInjector
+        // Behaves like DeskIn feeding a game that locks the cursor: only position changes are
+        // sent, a click repeats the position, and the game turns by the distance from the middle.
+        sealed class FakeGame : IPointer
         {
-            public int X, Y, W, H; public int[] Edges = new int[5]; public bool[] Down = new bool[5]; public bool BadEdge;
-            public void Move(int dx, int dy) { X += dx; Y += dy; }
-            public void Button(int i, bool down) { if (Down[i] == down) BadEdge = true; Down[i] = down; Edges[i]++; }
-            public void Wheel(int d, bool h) { if (h) H += d; else W += d; }
-        }
-
-        // Sits between the two ends and drops, duplicates and reorders packets.
-        sealed class BadNetwork
-        {
-            public readonly List<byte[]> ToHost = new List<byte[]>();
-            public bool Cut; public int Dropped;
-            readonly UdpClient a, b; readonly IPEndPoint host; IPEndPoint client; readonly double loss;
-            public BadNetwork(int port, int hostPort, double loss)
+            public const int Cx = 960, Cy = 600;
+            public int X, Y, Clicks, Wheel_, Events, ClickDrift; public bool Down; int px = Cx, py = Cy;
+            public int Error; // up to this many pixels off, like the real thing
+            readonly Random rnd = new Random(3);
+            public Native.Point MoveTo(int x, int y)
             {
-                this.loss = loss; host = new IPEndPoint(IPAddress.Loopback, hostPort);
-                a = Proto.Socket(new IPEndPoint(IPAddress.Loopback, port)); b = Proto.Socket(new IPEndPoint(IPAddress.Loopback, 0));
-                Pump(a, true, 1); Pump(b, false, 2);
+                if (Error > 0) { x += rnd.Next(-Error, 1); y += rnd.Next(-Error, 1); }
+                Native.Point p; p.X = x; p.Y = y;
+                if (x == px && y == py) return p;
+                px = x; py = y; Events++; X += x - Cx; Y += y - Cy;
+                return p;
             }
-            void Pump(UdpClient from, bool up, int seed)
-            {
-                Random r = new Random(seed); byte[] held = null;
-                Thread t = new Thread(delegate()
-                {
-                    while (true)
-                    {
-                        IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0); byte[] p;
-                        try { p = from.Receive(ref ep); } catch (SocketException) { continue; }
-                        if (up) { client = ep; lock (ToHost) ToHost.Add(p); }
-                        if (Cut || r.NextDouble() < loss) { Dropped++; continue; }
-                        if (loss > 0 && held == null && r.NextDouble() < 0.1) { held = p; continue; }
-                        Forward(p, up);
-                        if (loss > 0 && r.NextDouble() < 0.1) Forward(p, up);
-                        if (held != null) { Forward(held, up); held = null; }
-                    }
-                });
-                t.IsBackground = true; t.Start();
-            }
-            void Forward(byte[] p, bool up) { if (up) b.Send(p, p.Length, host); else a.Send(p, p.Length, client); }
-            public void Replay() { byte[][] all; lock (ToHost) all = ToHost.ToArray(); foreach (byte[] p in all) b.Send(p, p.Length, host); }
+            public void Button(int i, bool down) { if (down) Clicks++; Down = down; ClickDrift += Math.Abs(px - Cx) + Math.Abs(py - Cy); X += px - Cx; Y += py - Cy; }
+            public void Wheel(int d, bool h) { Wheel_ += d; }
         }
 
         static int failed;
         static void Check(string name, bool ok, string detail) { Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name + (detail == "" ? "" : "  [" + detail + "]")); if (!ok) failed++; }
-        static bool Wait(Func<bool> f, int ms) { for (int i = 0; i < ms / 10; i++) { if (f()) return true; Thread.Sleep(10); } return f(); }
-        static IPEndPoint Local(int port) { return new IPEndPoint(IPAddress.Loopback, port); }
 
+        static void Drain(Steer s) { for (int i = 0; i < 40; i++) s.Step(); }
+
+        [STAThread]
         static int Main(string[] args)
         {
             Native.SetProcessDPIAware(); Native.timeBeginPeriod(1);
-            byte[] key = Proto.KeyFromCode("ABCDE-FGHJK-MNPQR-STVWX");
-            Check("code ignores case and dashes", BitConverter.ToString(key) == BitConverter.ToString(Proto.KeyFromCode("abcdefghjkmnpqrstvwx")), "");
-
-            Recorder rec = new Recorder(); bool hidden = false;
-            HostServer host = new HostServer(Local(47911), key, rec, delegate { return hidden; });
-            BadNetwork net = new BadNetwork(47912, 47911, 0.2);
-            ClientLink link = new ClientLink(Local(47912), key);
-            Check("connects despite 20% packet loss", Wait(delegate { return link.Connected && host.Connected; }, 15000), "");
-
-            link.Move(500, 500); Thread.Sleep(100);
-            Check("nothing is sent while inactive", rec.X == 0 && rec.Y == 0, "");
-
-            link.Active = true;
-            Random r = new Random(7); int x = 0, y = 0, w = 0, clicks = 0;
-            for (int i = 0; i < 2000; i++)
+            FakeGame g = new FakeGame(); Steer s = new Steer(g, false);
+            s.Place(FakeGame.Cx, FakeGame.Cy, 800, 450, 1);
+            s.Move(50, 50); s.Step(); Check("nothing happens while off", g.Events == 0, "");
+            s.Start(); Drain(s);
+            Random r = new Random(5); int x = 0, y = 0, clicks = 0;
+            for (int i = 0; i < 5000; i++)
             {
-                int dx = r.Next(-40, 41), dy = r.Next(-40, 41); x += dx; y += dy; link.Move(dx, dy);
-                if (i % 40 == 0) { link.Button(0, true); link.Button(0, false); clicks++; }
-                if (i % 100 == 0) { link.Wheel(-120, false); w -= 120; }
-                Thread.Sleep(1);
+                int dx = r.Next(-30, 31), dy = r.Next(-30, 31); x += dx; y += dy; s.Move(dx, dy);
+                if (i % 50 == 0) { s.Button(0, true); s.Button(0, false); clicks++; }
+                if (r.Next(3) == 0) s.Step();
             }
-            Wait(delegate { return rec.X == x && rec.Y == y && rec.Edges[0] == clicks * 2 && rec.W == w; }, 3000);
-            Check("no movement lost on a bad network", rec.X == x && rec.Y == y, "sent " + x + "," + y + " got " + rec.X + "," + rec.Y + ", packets dropped " + net.Dropped);
-            Check("no click lost or stuck", rec.Edges[0] == clicks * 2 && !rec.Down[0] && !rec.BadEdge, clicks + " clicks, " + rec.Edges[0] + " edges");
-            Check("wheel matches", rec.W == w, "");
-
-            hidden = true;
-            Check("game mode reaches the laptop", Wait(delegate { return link.HostHidden; }, 3000), "ping " + link.Ping + " ms");
-            hidden = false;
-            Check("normal mode reaches the laptop", Wait(delegate { return !link.HostHidden; }, 3000), "");
-
-            Thread.Sleep(200); int bx = rec.X, be = rec.Edges[0];
-            net.Replay(); Thread.Sleep(400);
-            Check("replayed packets are ignored", rec.X == bx && rec.Edges[0] == be, "");
-
-            link.Button(1, true); Wait(delegate { return rec.Down[1]; }, 2000); bool held = rec.Down[1];
-            net.Cut = true;
-            Check("held button is released when the link drops", held && Wait(delegate { return !rec.Down[1]; }, 3000), "");
-            Check("laptop notices the drop", Wait(delegate { return !link.Connected; }, 4000), "");
-            net.Cut = false;
-            Check("reconnects by itself", Wait(delegate { return link.Connected && host.Connected; }, 15000), "");
-            link.Dispose(); Thread.Sleep(1300);
-
-            ClientLink bad = new ClientLink(Local(47911), Proto.KeyFromCode("00000-00000-00000-00000"));
-            Check("wrong pairing code is refused", !Wait(delegate { return bad.Connected || host.Connected; }, 2500), "");
-            bad.Dispose(); host.Dispose();
-
-            if (Array.IndexOf(args, "--live") >= 0) Live(key);
+            Drain(s);
+            Check("random movement with clicks arrives exactly", g.X == x && g.Y == y, "sent " + x + "," + y + " got " + g.X + "," + g.Y);
+            Check("clicks arrive and never move the view", g.Clicks == clicks && !g.Down && g.ClickDrift == 0, clicks + " clicks");
+            g.X = g.Y = 0; for (int i = 0; i < 300; i++) { s.Move(1, 0); s.Step(); } Drain(s);
+            Check("slow steady movement is not lost", g.X == 300 && g.Y == 0, "got " + g.X);
+            g.X = 0; s.Move(5000, 0); Drain(s); Check("a very fast flick is spread out, not lost", g.X == 5000, "got " + g.X);
+            int e = g.Events; g.X = g.Y = 0; Drain(s); Check("a resting mouse sends nothing", g.Events == e && g.X == 0, "");
+            s.Place(FakeGame.Cx, FakeGame.Cy, 800, 450, 0.75); g.X = 0; for (int i = 0; i < 400; i++) { s.Move(1, 0); s.Step(); } Drain(s);
+            Check("scaled picture keeps the fractions", Math.Abs(g.X - 300) <= 1, "got " + g.X + " of 300");
+            s.Place(FakeGame.Cx, FakeGame.Cy, 800, 450, 1); s.Start(); Drain(s); g.X = g.Y = 0; g.Error = 1; x = 0;
+            for (int i = 0; i < 1000; i++) { int d = i % 100 < 60 ? 9 : -7; x += d; s.Move(d, 0); s.Step(); }
+            Drain(s); e = g.Events; Drain(s);
+            Check("one-pixel placement errors do not add up", Math.Abs(g.X - x) <= 60 && Math.Abs(g.Y) <= 60 && g.Events == e, "expected " + x + ",0 got " + g.X + "," + g.Y);
+            if (Array.IndexOf(args, "--live") >= 0) Live();
             Console.WriteLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
             return failed == 0 ? 0 : 1;
         }
 
-        static void Synthetic(int dx, int dy)
+        // A stand-in for DeskIn's window: records the positions and clicks a real program sees.
+        sealed class FakeDeskIn : Form
         {
-            Native.Input[] i = new Native.Input[1]; i[0].Mouse.Dx = dx; i[0].Mouse.Dy = dy; i[0].Mouse.Flags = 0x2001;
+            public int X_, Y_, Moves, Clicks; public bool ClickOff; public Point Mid; Point last;
+            public FakeDeskIn()
+            {
+                FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual; TopMost = true; ShowInTaskbar = false;
+                Bounds = new Rectangle(200, 150, 960, 600); BackColor = Color.DimGray; Mid = last = new Point(480, 300);
+            }
+            protected override void OnMouseMove(MouseEventArgs e) { if (e.Location == last) return; last = e.Location; Moves++; X_ += e.X - Mid.X; Y_ += e.Y - Mid.Y; }
+            protected override void OnMouseDown(MouseEventArgs e) { Clicks++; if (Math.Abs(e.X - Mid.X) > 1 || Math.Abs(e.Y - Mid.Y) > 1) ClickOff = true; }
+            public void Reset() { X_ = Y_ = Moves = Clicks = 0; }
+        }
+        sealed class FixedWindow : DeskInWindow
+        {
+            public volatile bool Front = true;
+            public FixedWindow(Rectangle r) : base("") { Area.Left = r.Left; Area.Top = r.Top; Area.Right = r.Right; Area.Bottom = r.Bottom; }
+            public override bool InFront() { return Front; }
+        }
+
+        static void Synthetic(int dx, int dy, uint flags)
+        {
+            Native.Input[] i = new Native.Input[1]; i[0].Mouse.Dx = dx; i[0].Mouse.Dy = dy; i[0].Mouse.Flags = flags;
             Native.SendInput(1, i, Marshal.SizeOf(typeof(Native.Input)));
         }
 
-        static void Live(byte[] key)
+        // Notes what Steer asked for, so a loss can be placed before or after it.
+        sealed class Tap : IPointer
         {
-            Native.Point home, p; Native.GetCursorPos(out home);
-            Recorder rec = new Recorder();
-            using (HostServer host = new HostServer(Local(47913), key, rec, delegate { return true; }))
-            using (ClientLink link = new ClientLink(Local(47913), key))
-            using (Capture cap = new Capture(link, delegate { return true; }))
+            readonly IPointer to = new SystemPointer(); readonly Point mid; public int X, Y, N; Point last;
+            public Tap(Point mid) { this.mid = last = mid; }
+            public Native.Point MoveTo(int x, int y)
             {
-                bool on = Wait(delegate { return cap.Capturing; }, 3000);
-                Check("live: capture starts by itself when the game hides the cursor", on, "");
-                Native.Point a; Native.GetCursorPos(out a); int x0 = rec.X, y0 = rec.Y;
-                for (int i = 0; i < 300; i++) { Synthetic(i % 2 == 0 ? 5 : 3, i % 2 == 0 ? -2 : 1); Thread.Sleep(1); }
-                Thread.Sleep(150); Native.GetCursorPos(out p);
-                Check("live: every movement captured", rec.X - x0 == 1200 && rec.Y - y0 == -150, "sent 1200,-150 got " + (rec.X - x0) + "," + (rec.Y - y0));
-                Check("live: DeskIn would see no movement", p.X == a.X && p.Y == a.Y, "");
-                cap.Mode = Mode.Off;
-                Check("live: releases on request", Wait(delegate { return !cap.Capturing; }, 1000), "");
+                Native.Point q = to.MoveTo(x, y); Point p = new Point(q.X, q.Y);
+                if (p != last) { last = p; N++; X += p.X - mid.X; Y += p.Y - mid.Y; }
+                return q;
             }
-            using (HostServer host = new HostServer(Local(47914), key, new SystemInjector(), delegate { return true; }))
-            using (ClientLink link = new ClientLink(Local(47914), key))
+            public void Button(int i, bool d) { to.Button(i, d); }
+            public void Wheel(int d, bool h) { to.Wheel(d, h); }
+        }
+
+        static void Live()
+        {
+            Native.Point home; Native.GetCursorPos(out home);
+            FakeDeskIn w = null; ManualResetEvent ready = new ManualResetEvent(false);
+            Thread ui = new Thread(delegate() { w = new FakeDeskIn(); w.Shown += delegate { ready.Set(); }; Application.Run(w); });
+            ui.IsBackground = true; ui.SetApartmentState(ApartmentState.STA); ui.Start(); ready.WaitOne(); Thread.Sleep(150);
+            Tap tap = new Tap(new Point(680, 450));
+            using (Steer s = new Steer(tap, true))
             {
-                Wait(delegate { return link.Connected; }, 3000); link.Active = true;
-                Native.Point a, b; Native.GetCursorPos(out a);
-                int sx = a.X > 600 ? -1 : 1, sy = a.Y > 400 ? -1 : 1;
-                link.Move(60 * sx, 40 * sy); Thread.Sleep(150); Native.GetCursorPos(out b);
-                Check("live: host really moves the mouse", (b.X - a.X) * sx > 0 && (b.Y - a.Y) * sy > 0, "moved " + (b.X - a.X) + "," + (b.Y - a.Y));
-                link.Move(-60 * sx, -40 * sy); Thread.Sleep(150);
+                FixedWindow f = new FixedWindow(new Rectangle(200, 150, 960, 600));
+                using (Capture cap = new Capture(s, f, new Config()))
+                {
+                    cap.On = true; Thread.Sleep(400); w.Reset(); tap.X = tap.Y = tap.N = 0;
+                    Check("live: switches on", cap.Capturing, "");
+                    int x = 0, y = 0; Stopwatch t = Stopwatch.StartNew();
+                    for (int i = 0; i < 1200; i++)
+                    {
+                        int dx = i % 200 < 120 ? 6 : -4, dy = i % 90 < 40 ? 3 : -2; x += dx; y += dy;
+                        Synthetic(dx, dy, 0x2001); if (i % 150 == 149) { Synthetic(0, 0, 2); Synthetic(0, 0, 4); }
+                        Thread.Sleep(1);
+                    }
+                    long ms = t.ElapsedMilliseconds; Thread.Sleep(300);
+                    int ex = x / 2, ey = y / 2; // this window is half as wide as a 1920 screen
+                    Check("live: movement is turned into positions", Math.Abs(tap.X - ex) <= 3 && Math.Abs(tap.Y - ey) <= 3, "expected " + ex + "," + ey + " got " + tap.X + "," + tap.Y);
+                    Check("live: the window sees those positions", Math.Abs(w.X_ - ex) <= 25 && Math.Abs(w.Y_ - ey) <= 25, "got " + w.X_ + "," + w.Y_ + "; " + w.Moves + " of " + tap.N + " positions in " + ms + " ms");
+                    Check("live: clicks land in the middle", w.Clicks == 8 && !w.ClickOff, w.Clicks + " of 8");
+                    f.Front = false; Thread.Sleep(150);
+                    Check("live: lets go when DeskIn is not in front", !cap.Capturing, "");
+                    Native.Point a, b; Native.GetCursorPos(out a); Synthetic(20, 0, 0x2001); Thread.Sleep(60); Native.GetCursorPos(out b);
+                    Check("live: normal mouse works again", b.X != a.X, "");
+                }
             }
-            System.Windows.Forms.Cursor.Position = new System.Drawing.Point(home.X, home.Y);
+            w.Invoke((Action)delegate { w.Close(); });
+            Native.SetCursorPos(home.X, home.Y);
         }
     }
 }

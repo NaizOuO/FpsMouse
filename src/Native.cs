@@ -22,6 +22,10 @@ namespace FpsMouse
         [DllImport("kernel32", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32", SetLastError = true)] public static extern uint SendInput(uint n, Input[] inputs, int size);
         [DllImport("user32")] public static extern bool GetCursorPos(out Point p);
+        [DllImport("user32")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32")] public static extern int GetSystemMetrics(int i);
+        [DllImport("user32")] public static extern bool GetClientRect(IntPtr w, out Rect r);
+        [DllImport("user32")] public static extern bool ClientToScreen(IntPtr w, ref Point p);
         [DllImport("user32")] public static extern bool GetCursorInfo(ref CursorInfo info);
         [DllImport("user32", SetLastError = true)] public static extern bool RegisterRawInputDevices(RawDevice[] d, uint n, uint size);
         [DllImport("user32")] public static extern uint GetRawInputData(IntPtr raw, uint cmd, byte[] data, ref uint size, uint header);
@@ -37,11 +41,13 @@ namespace FpsMouse
         // Marks input we generate ourselves so our own hook never captures it again.
         public static readonly IntPtr Signature = (IntPtr)0x46504D31;
 
-        public static bool CursorHidden()
+        // Only for the log: tells whether DeskIn hides the laptop's cursor when a game does.
+        public static string CursorState()
         {
             CursorInfo i = new CursorInfo();
             i.Size = Marshal.SizeOf(typeof(CursorInfo));
-            return GetCursorInfo(ref i) && i.Flags == 0; // 1 = showing, 2 = suppressed by touch
+            if (!GetCursorInfo(ref i)) return "unknown";
+            return i.Flags == 0 ? "hidden" : i.Cursor == IntPtr.Zero ? "none" : "shape " + i.Cursor.ToInt64().ToString("X");
         }
 
         // The lock screen, UAC and Ctrl+Alt+Del live on a desktop we cannot open.
@@ -54,22 +60,37 @@ namespace FpsMouse
         }
     }
 
-    sealed class SystemInjector : IInjector
+    sealed class SystemPointer : IPointer
     {
         static readonly uint[] Down = { 0x2, 0x8, 0x20, 0x80, 0x80 };
         static readonly uint[] Up = { 0x4, 0x10, 0x40, 0x100, 0x100 };
 
-        static void Send(int dx, int dy, uint data, uint flags)
+        static void Send(uint data, uint flags)
         {
             Native.Input[] i = new Native.Input[1];
-            i[0].Mouse.Dx = dx; i[0].Mouse.Dy = dy;
             i[0].Mouse.Data = data; i[0].Mouse.Flags = flags;
             i[0].Mouse.Extra = Native.Signature;
             Native.SendInput(1, i, Marshal.SizeOf(typeof(Native.Input)));
         }
 
-        public void Move(int dx, int dy) { Send(dx, dy, 0, 0x1 | 0x2000); } // relative, no coalescing
-        public void Button(int i, bool down) { Send(0, 0, i < 3 ? 0u : (uint)(i - 2), down ? Down[i] : Up[i]); }
-        public void Wheel(int delta, bool horizontal) { Send(0, 0, unchecked((uint)delta), horizontal ? 0x1000u : 0x800u); }
+        // SetCursorPos would be exact, but a window misses about a quarter of such moves.
+        // SendInput always arrives and can land one pixel off, so the real spot is returned.
+        public Native.Point MoveTo(int x, int y)
+        {
+            int vx = Native.GetSystemMetrics(76), vy = Native.GetSystemMetrics(77);
+            long vw = Native.GetSystemMetrics(78), vh = Native.GetSystemMetrics(79);
+            Native.Input[] i = new Native.Input[1];
+            i[0].Mouse.Dx = (int)(((x - vx) * 65536L + 32768) / vw);
+            i[0].Mouse.Dy = (int)(((y - vy) * 65536L + 32768) / vh);
+            i[0].Mouse.Flags = 0x1 | 0x8000 | 0x4000 | 0x2000; // absolute, all screens, no coalescing
+            i[0].Mouse.Extra = Native.Signature;
+            Native.SendInput(1, i, Marshal.SizeOf(typeof(Native.Input)));
+            Native.Point want, p;
+            want.X = x; want.Y = y;
+            if (!Native.GetCursorPos(out p) || Math.Abs(p.X - x) > 2 || Math.Abs(p.Y - y) > 2) return want; // not there yet
+            return p;
+        }
+        public void Button(int i, bool down) { Send(i < 3 ? 0u : (uint)(i - 2), down ? Down[i] : Up[i]); }
+        public void Wheel(int delta, bool horizontal) { Send(unchecked((uint)delta), horizontal ? 0x1000u : 0x800u); }
     }
 }
